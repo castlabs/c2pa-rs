@@ -1,0 +1,14 @@
+# AGENTS.md
+
+## ORIproof Product PR links
+
+castlabs tracks some work in this repository in a private Product
+repository. For PRs related to ORIproof roadmap work, read and follow the
+[Product-maintained PR linking instructions](https://github.com/castlabs/stardustproof-oriproof-product/blob/main/docs/component-pr-links.md)
+before preparing the PR description.
+
+The guide is private. If you cannot open it, for example as an external
+contributor, do not add Product references; describe the PR as usual and a
+castlabs maintainer will link it from the Product side if needed. Because
+this repository is public, castlabs maintainers should use the guide's
+Product-side form whenever a Product reference should not appear here.
