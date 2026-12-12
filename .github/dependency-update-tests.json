@@ -1,0 +1,17 @@
+{
+  "tests": [
+    {
+      "paths": [
+        ""
+      ],
+      "checks": [
+        "Unit tests (OpenSSL installed)",
+        "Unit tests (Rust native crypto installed)",
+        "Unit tests (Wasm)",
+        "Clippy",
+        "License / vulnerability audit"
+      ]
+    }
+  ],
+  "exempt_paths": []
+}
