@@ -275,7 +275,7 @@ jobs:
             else
               mv "$out/full.patch" "$out/diff.patch"
               echo "context_ok=true" >> "$GITHUB_OUTPUT"
-              echo "changed_sha=$(awk '/^([+-]|Binary files )/' "$out/diff.patch" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+              echo "changed_sha=$(awk '/^index /{idx=$0} /^Binary files /{print idx} /^[+-]/' "$out/diff.patch" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
             fi
           else
             echo "Could not fetch the PR context; skipping classification."
@@ -372,6 +372,7 @@ jobs:
       issues: write
       checks: read
       statuses: read
+      actions: read # workflow runs, for the bot-push evidence
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -439,12 +440,13 @@ jobs:
             [[ "$ok" == *ok* ]]
           }
           # Positive evidence that only the bot pushed this head: every
-          # pull_request(_target) run on it was started by the PR's author. The
-          # bots rebase rather than add to someone else's commits. No runs, a
-          # push, reopen or retarget by anyone else, or a failed read is no evidence.
+          # pull_request run (CI) of this PR on it was started by the PR's
+          # author, read in full. The bots rebase rather than add to someone
+          # else's commits. No runs, a run by anyone else (push, reopen,
+          # retarget) or a failed read is no evidence, so review is required.
           bot_pushed() {
-            actors=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=100" \
-              --jq '[.workflow_runs[] | select(.event == "pull_request" or .event == "pull_request_target") | .actor.login] | unique | join(" ")') || return 1
+            actors=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+              --jq ".workflow_runs[] | select(any(.pull_requests[]?; .number == $PR)) | .actor.login" | sort -u | paste -sd' ') || return 1
             [ "$actors" = "$AUTHOR" ]
           }
           merge() {
