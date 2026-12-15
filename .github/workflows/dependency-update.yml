@@ -172,9 +172,13 @@ jobs:
             | base64 -d > "$out/config.json" 2>/dev/null || echo '{}' > "$out/config.json"
           jq -e 'type == "object"' "$out/config.json" >/dev/null 2>&1 || echo '{}' > "$out/config.json"
           echo "config_sha=$(sha256sum < "$out/config.json" | cut -c1-64)" >> "$GITHUB_OUTPUT"
-          # REST, paginated: gh pr view --json files stops at 100 files.
-          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)' \
-            | jq -R -s -c 'split("\n") | map(select(length > 0)) | unique' > "$out/files.json"
+          # REST, paginated: gh pr view --json files stops at 100 files. The
+          # endpoint itself stops at 3,000; a shorter list than the PR's count
+          # leaves the PR unverified.
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | [.filename, (.previous_filename // empty)]' \
+            | jq -s -c . > "$out/records.json"
+          total=$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)
+          jq -c 'map(.[]) | unique' "$out/records.json" > "$out/files.json"
 
           # Required checks for the changed files; files that map to no rule.
           # Workflow and action files never count as tested: a maintainer
@@ -187,6 +191,9 @@ jobs:
             {required: ([$f[0][] as $file | $rules[] | . as $rule | select($file | match($rule.paths)) | .checks[]] | unique),
              unmapped: [$f[0][] | . as $file | select(workflow or
                           (([$rules[] | . as $rule | select($file | match($rule.paths))] | length) == 0 and (match($ex) | not)))]}' > "$out/plan.json"
+          if [ "$(jq length "$out/records.json")" -lt "$total" ]; then
+            jq -c '.unmapped += ["(changed-file list incomplete)"]' "$out/plan.json" > "$out/plan.tmp" && mv "$out/plan.tmp" "$out/plan.json"
+          fi
           echo "Plan: $(jq -c . "$out/plan.json")"
 
           # PR updates wait up to 5 h; follow-ups take one snapshot and leave
@@ -268,7 +275,7 @@ jobs:
             else
               mv "$out/full.patch" "$out/diff.patch"
               echo "context_ok=true" >> "$GITHUB_OUTPUT"
-              echo "changed_sha=$(awk '/^[+-]/' "$out/diff.patch" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+              echo "changed_sha=$(awk '/^([+-]|Binary files )/' "$out/diff.patch" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
             fi
           else
             echo "Could not fetch the PR context; skipping classification."
@@ -374,6 +381,7 @@ jobs:
           BASE: ${{ needs.resolve.outputs.base_ref }}
           PR_URL: ${{ needs.resolve.outputs.url }}
           HEAD_REF: ${{ needs.resolve.outputs.head_ref }}
+          AUTHOR: ${{ needs.resolve.outputs.author }}
           TESTS: ${{ needs.collect.outputs.tests_state }}
           DETAIL: ${{ needs.collect.outputs.tests_detail }}
           PERCY_CLEAN: ${{ needs.collect.outputs.percy_clean }}
@@ -429,6 +437,15 @@ jobs:
                   case "$perm" in admin|maintain|write) echo ok ;; esac
                 done || true)
             [[ "$ok" == *ok* ]]
+          }
+          # Positive evidence that only the bot pushed this head: every
+          # pull_request(_target) run on it was started by the PR's author. The
+          # bots rebase rather than add to someone else's commits. No runs, a
+          # push, reopen or retarget by anyone else, or a failed read is no evidence.
+          bot_pushed() {
+            actors=$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event == "pull_request" or .event == "pull_request_target") | .actor.login] | unique | join(" ")') || return 1
+            [ "$actors" = "$AUTHOR" ]
           }
           merge() {
             unchanged && gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" && return 0
@@ -492,9 +509,9 @@ jobs:
               elif [ "$retargeted" -gt 0 ]; then
                 label deps:retargeted d93f0b "Retargeted dependency PR; a maintainer merges it"
                 msg="Tests pass on this head, but this PR was retargeted at some point and CI does not rerun on a retarget. A maintainer makes sure CI ran against the current target (push, or close and reopen) and merges it."
-              elif has_label deps:has-fix && [ "$PERCY_CLEAN" != true ] && ! approved_at_head; then
+              elif ! bot_pushed && [ "$PERCY_CLEAN" != true ] && ! approved_at_head; then
                 waiting
-                msg="Checks pass. Someone other than the bot pushed to this PR, so it needs a clean cl-percy verdict (\`@cl-percy start\`) or a maintainer's approval on this head; rechecked hourly while labeled \`deps:awaiting-approval\`."
+                msg="Checks pass. This head was not shown to be pushed by the bot alone (for example someone else pushed a fix), so it needs a clean cl-percy verdict (\`@cl-percy start\`) or a maintainer's approval on this head; rechecked hourly while labeled \`deps:awaiting-approval\`."
               elif ! protected=$(gh api "repos/$REPO/branches/$BASE" --jq .protected) || { [ "$protected" != true ] && [ "$protected" != false ]; }; then
                 msg="Could not determine whether \`$BASE\` is protected; not merging. Re-run later."
               elif [ "$protected" = false ] && [ "$HUMAN_APPROVAL" != true ]; then
