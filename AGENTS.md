@@ -12,3 +12,10 @@ contributor, do not add Product references; describe the PR as usual and a
 castlabs maintainer will link it from the Product side if needed. Because
 this repository is public, castlabs maintainers should use the guide's
 Product-side form whenever a Product reference should not appear here.
+
+## Automated review
+
+For PRs reviewed by cl-percy, read and follow the
+[Product-maintained review guide](https://github.com/castlabs/stardustproof-oriproof-product/blob/main/docs/automated-review.md).
+The guide is private. If you cannot open it, for example as an external
+contributor, answer the review's findings in their threads as usual.
