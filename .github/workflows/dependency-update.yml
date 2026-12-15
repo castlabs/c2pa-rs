@@ -156,6 +156,7 @@ jobs:
       config_sha: ${{ steps.wait.outputs.config_sha }}
       changed_sha: ${{ steps.wait.outputs.changed_sha }}
       context_ok: ${{ steps.wait.outputs.context_ok }}
+      uploaded: ${{ steps.upload.outcome }}
     steps:
       - id: wait
         env:
@@ -283,17 +284,18 @@ jobs:
           fi
       - if: steps.wait.outputs.tests_state == 'failed' && steps.wait.outputs.context_ok == 'true' && github.event_name == 'pull_request_target'
         # A failed upload leaves classify without input; act then posts the manual fallback.
+        id: upload
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dependency-review-context
+          name: dependency-review-context-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ctx/
           retention-days: 7
 
   classify:
     name: dependency-update classify
     needs: [resolve, collect]
-    if: needs.collect.outputs.tests_state == 'failed' && needs.collect.outputs.context_ok == 'true' && github.event_name == 'pull_request_target'
+    if: needs.collect.outputs.tests_state == 'failed' && needs.collect.outputs.uploaded == 'success' && github.event_name == 'pull_request_target'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -308,7 +310,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dependency-review-context
+          name: dependency-review-context-${{ github.run_attempt }}
           path: .dependency-review
       - id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f
@@ -449,6 +451,10 @@ jobs:
               --jq ".workflow_runs[] | select(any(.pull_requests[]?; .number == $PR)) | .actor.login" | sort -u | paste -sd' ') || return 1
             [ "$actors" = "$AUTHOR" ]
           }
+          request_percy() { # watch mode; a verdict on the head can satisfy the policy
+            gh label create percival -R "$REPO" --color 5319e7 --description "cl-percy watch mode" --force >/dev/null
+            gh pr edit "$PR" -R "$REPO" --add-label percival >/dev/null
+          }
           merge() {
             unchanged && gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" && return 0
             # Another run may have merged it meanwhile: nothing to report.
@@ -513,6 +519,7 @@ jobs:
                 msg="Tests pass on this head, but this PR was retargeted at some point and CI does not rerun on a retarget. A maintainer makes sure CI ran against the current target (push, or close and reopen) and merges it."
               elif ! bot_pushed && [ "$PERCY_CLEAN" != true ] && ! approved_at_head; then
                 waiting
+                [ "$HUMAN_APPROVAL" = true ] || request_percy
                 msg="Checks pass. This head was not shown to be pushed by the bot alone (for example someone else pushed a fix), so it needs a clean cl-percy verdict (\`@cl-percy start\`) or a maintainer's approval on this head; rechecked hourly while labeled \`deps:awaiting-approval\`."
               elif ! protected=$(gh api "repos/$REPO/branches/$BASE" --jq .protected) || { [ "$protected" != true ] && [ "$protected" != false ]; }; then
                 msg="Could not determine whether \`$BASE\` is protected; not merging. Re-run later."
@@ -526,8 +533,7 @@ jobs:
                   who="a maintainer's approval (cl-percy is input, not authorization, in this repository)"
                 else
                   who="an approval (cl-percy's clean review or a maintainer's)"
-                  gh label create percival -R "$REPO" --color 5319e7 --description "cl-percy watch mode" --force >/dev/null
-                  gh pr edit "$PR" -R "$REPO" --add-label percival >/dev/null
+                  request_percy
                 fi
                 msg="Tests pass. This head merges after $who on it; rechecked hourly while labeled \`deps:awaiting-approval\`."
               fi
