@@ -25,7 +25,13 @@
 #    or break something. Follow-up runs only check merge eligibility.
 # 3. act (no Claude): merges, labels, comments, or opens a
 #    "Recommended dependency update would break" issue. Model output is
-#    published only inside code blocks.
+#    published only inside code blocks and never decides a merge. Merging a
+#    passing head needs an approval on that head when the branch is
+#    protected (cl-percy's or a writer's), when the config sets
+#    "human_approval": true (a writer's only), or when someone other than
+#    the bot pushed to the PR (deps:has-fix; a clean cl-percy verdict also
+#    counts). A PR that was ever retargeted is left to a maintainer.
+#    Merges use GITHUB_TOKEN, so they start no push workflows.
 #
 # Needs the CLAUDE_CODE_OAUTH_TOKEN org secret as both an Actions secret and
 # a Dependabot secret (Dependabot-triggered runs only see Dependabot secrets).
@@ -65,6 +71,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write # repository_dispatch
+      issues: read # list labeled PRs through the issues API
       pull-requests: read
     steps:
       - env:
@@ -88,7 +95,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      pull-requests: read
+      issues: write # create the deps:has-fix label
+      pull-requests: write # add deps:has-fix
     outputs:
       eligible: ${{ steps.pr.outputs.eligible }}
       number: ${{ steps.pr.outputs.number }}
@@ -105,6 +113,8 @@ jobs:
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number || github.event.check_run.pull_requests[0].number || github.event.client_payload.pr }}
           EVENT_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
+          ACTION: ${{ github.event.action }}
+          SENDER: ${{ github.event.sender.login }}
         run: |
           set -euo pipefail
           gh api "repos/$REPO/pulls/$NUMBER" --jq '{
@@ -117,6 +127,14 @@ jobs:
           echo "eligible=$eligible" >> "$GITHUB_OUTPUT"
           jq -r 'to_entries[] | select(.key | IN("number","head_sha","head_ref","base_sha","base_ref","author","url")) | "\(.key)=\(.value)"' pr.json >> "$GITHUB_OUTPUT"
           echo "PR: $(jq -c . pr.json) eligible=$eligible"
+          # A push by anyone but the bot that opened the PR (a fix, an amend,
+          # a base sync) marks the PR for review before any merge. The marker
+          # is never removed by this workflow.
+          if [ "$eligible" = true ] && [ "$GITHUB_EVENT_NAME" = pull_request_target ] && [ "$ACTION" = synchronize ] \
+            && [ "$SENDER" != "$(jq -r .author pr.json)" ]; then
+            gh label create deps:has-fix -R "$REPO" --color 0e8a16 --description "Dependency PR with pushes beyond the bot's update" --force >/dev/null
+            gh pr edit "$NUMBER" -R "$REPO" --add-label deps:has-fix >/dev/null
+          fi
 
   collect:
     name: dependency-update collect
@@ -135,7 +153,13 @@ jobs:
       tests_detail: ${{ steps.wait.outputs.tests_detail }}
       percy_clean: ${{ steps.wait.outputs.percy_clean }}
       failed_set: ${{ steps.wait.outputs.failed_set }}
+      config_sha: ${{ steps.wait.outputs.config_sha }}
+      changed_sha: ${{ steps.wait.outputs.changed_sha }}
       context_ok: ${{ steps.wait.outputs.context_ok }}
+      uploaded: ${{ steps.upload.outcome }}
+      # A "re-run failed jobs" reuses this job and its outputs, so classify
+      # downloads the artifact under the name this job's attempt gave it.
+      artifact: dependency-review-context-${{ github.run_attempt }}
     steps:
       - id: wait
         env:
@@ -151,15 +175,29 @@ jobs:
           gh api "repos/$REPO/contents/.github/dependency-update-tests.json?ref=$BASE_SHA" --jq .content \
             | base64 -d > "$out/config.json" 2>/dev/null || echo '{}' > "$out/config.json"
           jq -e 'type == "object"' "$out/config.json" >/dev/null 2>&1 || echo '{}' > "$out/config.json"
-          gh pr view "$PR" -R "$REPO" --json files --jq '[.files[].path]' > "$out/files.json"
+          echo "config_sha=$(sha256sum < "$out/config.json" | cut -c1-64)" >> "$GITHUB_OUTPUT"
+          # REST, paginated: gh pr view --json files stops at 100 files. The
+          # endpoint itself stops at 3,000; a shorter list than the PR's count
+          # leaves the PR unverified.
+          gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[] | [.filename, (.previous_filename // empty)]' \
+            | jq -s -c . > "$out/records.json"
+          total=$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)
+          jq -c 'map(.[]) | unique' "$out/records.json" > "$out/files.json"
 
           # Required checks for the changed files; files that map to no rule.
+          # Workflow and action files never count as tested: a maintainer
+          # merges updates of workflow dependencies. A rule without checks
+          # covers nothing; only exempt_paths exempt a file.
           jq -n --slurpfile c "$out/config.json" --slurpfile f "$out/files.json" '
-            ($c[0].tests // []) as $rules | ($c[0].exempt_paths // []) as $ex |
+            [($c[0].tests // [])[] | select((.checks // []) | length > 0)] as $rules | ($c[0].exempt_paths // []) as $ex |
             def match($p): . as $file | any($p[]; . as $x | $file == $x or ($x | endswith("/")) and ($file | startswith($x)) or $x == "");
+            def workflow: startswith(".github/workflows/") or startswith(".github/actions/");
             {required: ([$f[0][] as $file | $rules[] | . as $rule | select($file | match($rule.paths)) | .checks[]] | unique),
-             unmapped: [$f[0][] | . as $file | select(([$rules[] | . as $rule | select($file | match($rule.paths))] | length) == 0)
-                        | select(match($ex) | not)]}' > "$out/plan.json"
+             unmapped: [$f[0][] | . as $file | select(workflow or
+                          (([$rules[] | . as $rule | select($file | match($rule.paths))] | length) == 0 and (match($ex) | not)))]}' > "$out/plan.json"
+          if [ "$(jq length "$out/records.json")" -lt "$total" ]; then
+            jq -c '.unmapped += ["(changed-file list incomplete)"]' "$out/plan.json" > "$out/plan.tmp" && mv "$out/plan.tmp" "$out/plan.json"
+          fi
           echo "Plan: $(jq -c . "$out/plan.json")"
 
           # PR updates wait up to 5 h; follow-ups take one snapshot and leave
@@ -172,10 +210,11 @@ jobs:
           while :; do
             gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
               --jq '.check_runs[] | select((.app.slug == "github-actions" and (.name | startswith("dependency-update "))) | not)
-                    | {id, name, status, conclusion, app: .app.slug}' | jq -s . > "$out/runs.json"
-            gh api "repos/$REPO/commits/$SHA/status" \
-              --jq '[.statuses[] | {name: .context, status: (if .state == "pending" then "in_progress" else "completed" end),
-                     conclusion: (if .state == "success" then "success" elif .state == "pending" then null else "failure" end), app: "status", id}]' > "$out/statuses.json"
+                    | {id, name, status, conclusion, app: .app.slug, title: .output.title}' | jq -s . > "$out/runs.json"
+            gh api --paginate "repos/$REPO/commits/$SHA/status?per_page=100" \
+              --jq '.statuses[] | {name: .context, status: (if .state == "pending" then "in_progress" else "completed" end),
+                     conclusion: (if .state == "success" then "success" elif .state == "pending" then null else "failure" end), app: "status", id}' \
+              | jq -s . > "$out/statuses.json"
             jq -s 'add' "$out/runs.json" "$out/statuses.json" > "$out/checks.json"
             waiting=$(jq --slurpfile p "$out/plan.json" '
               def hit($r): if ($r | endswith("*")) then (.name | startswith($r[:-1])) else .name == $r end;
@@ -193,9 +232,12 @@ jobs:
             ($p[0].required) as $req | . as $checks |
             if any(.[]; (review | not) and .status == "completed" and bad) then "failed"
             elif any(.[]; .status != "completed") then "pending"
-            elif any($req[]; . as $r | any($checks[]; hit($r) and .conclusion == "success") | not) then "unverified"
+            elif any($req[]; . as $r | [$checks[] | select(hit($r))] | length == 0 or any(.[]; .conclusion != "success")) then "unverified"
             elif ($p[0].unmapped | length) > 0 then "unverified"
-            elif any(.[]; review and .status == "completed" and .conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral") then "review_blocked"
+            # Percival is neutral both for "Nothing was reviewed" and for a review that
+            # did not finish; only the first is no block (a changed title fails safe).
+            elif any(.[]; review and .status == "completed" and .conclusion != "success" and .conclusion != "skipped"
+                     and (.conclusion != "neutral" or .title != "Nothing was reviewed")) then "review_blocked"
             elif ($req | length) > 0 then "passed"
             else "exempt" end' "$out/checks.json")
           percy_clean=$(jq -r 'any(.[]; .app == "cl-percy" and .name == "Percival" and .conclusion == "success")' "$out/checks.json")
@@ -232,28 +274,31 @@ jobs:
           if gh pr view "$PR" -R "$REPO" --json title,body,files,commits > "$out/pr.json" \
             && gh pr diff "$PR" -R "$REPO" > "$out/full.patch"; then
             if [ "$(wc -c < "$out/full.patch")" -gt 300000 ]; then
-              head -c 300000 "$out/full.patch" > "$out/diff.patch"
-              echo "NOTE: diff.patch is truncated to 300000 bytes; the update is incomplete here." >> "$out/checks.md"
+              echo "The diff exceeds 300000 bytes; skipping classification."
+              echo "context_ok=false" >> "$GITHUB_OUTPUT"
             else
               mv "$out/full.patch" "$out/diff.patch"
+              echo "context_ok=true" >> "$GITHUB_OUTPUT"
+              echo "changed_sha=$(awk '/^index /{idx=$0} /^Binary files /{print idx} /^[+-]/' "$out/diff.patch" | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
             fi
-            rm -f "$out/full.patch"
-            echo "context_ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "Could not fetch the PR context; skipping classification."
             echo "context_ok=false" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.wait.outputs.tests_state == 'failed' && steps.wait.outputs.context_ok == 'true' && github.event_name == 'pull_request_target'
+        # A failed upload leaves classify without input; act then posts the manual fallback.
+        id: upload
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dependency-review-context
+          name: dependency-review-context-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ctx/
           retention-days: 7
 
   classify:
     name: dependency-update classify
     needs: [resolve, collect]
-    if: needs.collect.outputs.tests_state == 'failed' && needs.collect.outputs.context_ok == 'true' && github.event_name == 'pull_request_target'
+    if: needs.collect.outputs.tests_state == 'failed' && needs.collect.outputs.uploaded == 'success' && github.event_name == 'pull_request_target'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -268,7 +313,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dependency-review-context
+          name: ${{ needs.collect.outputs.artifact }}
           path: .dependency-review
       - id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f
@@ -304,11 +349,13 @@ jobs:
                  shipped behaviour or break an interface, platform or consumer.
             Write plain text without Markdown, links or URLs. Keep fields short and factual.
             what_breaks is a few words for an issue title.
+          # Read(./**) scopes Read, Glob and Grep to the checkout; with
+          # dontAsk, reads elsewhere (runner files, other processes) are denied.
           claude_args: >-
             --max-turns 40
             --permission-mode dontAsk
             --tools Read,Glob,Grep
-            --allowedTools Read,Glob,Grep
+            --allowedTools "Read(./**)"
             --disallowedTools "mcp__*"
             --strict-mcp-config
             --no-session-persistence
@@ -330,6 +377,7 @@ jobs:
       issues: write
       checks: read
       statuses: read
+      actions: read # workflow runs, for the bot-push evidence
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -339,44 +387,76 @@ jobs:
           BASE: ${{ needs.resolve.outputs.base_ref }}
           PR_URL: ${{ needs.resolve.outputs.url }}
           HEAD_REF: ${{ needs.resolve.outputs.head_ref }}
+          AUTHOR: ${{ needs.resolve.outputs.author }}
           TESTS: ${{ needs.collect.outputs.tests_state }}
           DETAIL: ${{ needs.collect.outputs.tests_detail }}
           PERCY_CLEAN: ${{ needs.collect.outputs.percy_clean }}
           FAILED_SET: ${{ needs.collect.outputs.failed_set }}
+          CONFIG_SHA: ${{ needs.collect.outputs.config_sha }}
+          CHANGED_SHA: ${{ needs.collect.outputs.changed_sha }}
           RESULT: ${{ needs.classify.outputs.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          unchanged() { # the PR still has the evaluated head and base and is open
-            [ "$(gh pr view "$PR" -R "$REPO" --json headRefOid,baseRefName,state --jq '[.headRefOid, .baseRefName, .state] | @tsv')" \
-              = "$(printf '%s\t%s\tOPEN' "$SHA" "$BASE")" ]
+          unchanged() { # the PR still has the evaluated head and base and is open; a failed read stops the step
+            live=$(gh pr view "$PR" -R "$REPO" --json headRefOid,baseRefName,state --jq '[.headRefOid, .baseRefName, .state] | @tsv') || exit 1
+            [ "$live" = "$(printf '%s\t%s\tOPEN' "$SHA" "$BASE")" ]
           }
           if ! unchanged; then echo "PR changed since evaluation; a newer run handles it."; exit 0; fi
-          label() {
-            gh label create "$1" -R "$REPO" --color "$2" --description "$3" --force >/dev/null
-            gh pr edit "$PR" -R "$REPO" --add-label "$1" >/dev/null
+          # Each evaluation sets one current state label and drops the others;
+          # with no name it only drops them.
+          label() { # [name color description]
+            args=()
+            if [ -n "${1:-}" ]; then
+              gh label create "$1" -R "$REPO" --color "$2" --description "$3" --force >/dev/null
+              args=(--add-label "$1")
+            fi
+            for l in deps:needs-tests deps:needs-review deps:would-break deps:needs-fix deps:awaiting-approval; do
+              [ "$l" = "${1:-}" ] || ! has_label "$l" || args+=(--remove-label "$l")
+            done
+            [ ${#args[@]} -eq 0 ] || gh pr edit "$PR" -R "$REPO" "${args[@]}" >/dev/null
           }
+          waiting() { label deps:awaiting-approval c5def5 "Tested dependency update waiting for approval"; }
           # Fails the step (no merge) if the labels can't be read.
           labels=$(gh pr view "$PR" -R "$REPO" --json labels --jq '[.labels[].name]')
           has_label() { printf '%s' "$labels" | jq -e --arg l "$1" 'index($l) != null' >/dev/null; }
-          upsert_comment() { # marker body
+          upsert_comment() { # marker body; the marker is the first line
             id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$1\"))) | .id" | head -n1)
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$1\"))) | .id" | head -n1)
             if [ -n "$id" ]; then gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$2" >/dev/null
             else gh api "repos/$REPO/issues/$PR/comments" -f body="$2" >/dev/null; fi
           }
-          # An approval on exactly this head from cl-percy or a user with write access.
+          # An approval on exactly this head from a user with write access, or
+          # from cl-percy unless the repository requires a human approval.
+          # Both lookups must succeed; a failed or partial answer never approves.
           approved_at_head() {
-            [ "$(gh pr view "$PR" -R "$REPO" --json reviewDecision --jq .reviewDecision)" = APPROVED ] || return 1
-            ok=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate --jq '.[] | select(.state != "COMMENTED") | [.user.login, .state, .commit_id] | @tsv' \
+            # reviewDecision is empty where no rule requires reviews.
+            rd=$(gh pr view "$PR" -R "$REPO" --json reviewDecision --jq '.reviewDecision // ""') || return 1
+            [ -z "$rd" ] || [ "$rd" = APPROVED ] || return 1
+            reviews=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate --jq '.[] | select(.state != "COMMENTED") | [.user.login, .state, .commit_id] | @tsv') || return 1
+            ok=$(printf '%s\n' "$reviews" \
               | awk -F'\t' '{last[$1]=$2"\t"$3} END {for (u in last) print u"\t"last[u]}' \
               | while IFS=$'\t' read -r user state commit; do
                   [ "$state" = APPROVED ] && [ "$commit" = "$SHA" ] || continue
-                  if [ "$user" = "cl-percy[bot]" ]; then echo ok; continue; fi
+                  if [ "$user" = "cl-percy[bot]" ]; then [ "$HUMAN_APPROVAL" = true ] || echo ok; continue; fi
                   perm=$(gh api "repos/$REPO/collaborators/$user/permission" --jq .permission 2>/dev/null || true)
                   case "$perm" in admin|maintain|write) echo ok ;; esac
                 done || true)
             [[ "$ok" == *ok* ]]
+          }
+          # Positive evidence that only the bot pushed this head: every
+          # pull_request run (CI) of this PR on it was started by the PR's
+          # author, read in full. The bots rebase rather than add to someone
+          # else's commits. No runs, a run by anyone else (push, reopen,
+          # retarget) or a failed read is no evidence, so review is required.
+          bot_pushed() {
+            actors=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&event=pull_request&per_page=100" \
+              --jq ".workflow_runs[] | select(any(.pull_requests[]?; .number == $PR)) | .actor.login" | sort -u | paste -sd' ') || return 1
+            [ "$actors" = "$AUTHOR" ]
+          }
+          request_percy() { # watch mode; a verdict on the head can satisfy the policy
+            gh label create percival -R "$REPO" --color 5319e7 --description "cl-percy watch mode" --force >/dev/null
+            gh pr edit "$PR" -R "$REPO" --add-label percival >/dev/null
           }
           merge() {
             unchanged && gh pr merge "$PR" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" && return 0
@@ -397,10 +477,7 @@ jobs:
           head="**Dependency update** ([run]($RUN_URL)) on \`${SHA:0:12}\`: tests \`$TESTS\`
           $(block "$DETAIL")"
           recheck="gh api repos/$REPO/dispatches -f event_type=dependency-update -F 'client_payload[pr]=$PR'"
-          if [ "$GITHUB_EVENT_NAME" = pull_request_target ]; then
-            # A PR update starts over; only a passing head waits for approval.
-            case "$TESTS" in passed|exempt|review_blocked) ;; *) gh pr edit "$PR" -R "$REPO" --remove-label deps:awaiting-approval >/dev/null 2>&1 || true ;; esac
-          else
+          if [ "$GITHUB_EVENT_NAME" != pull_request_target ]; then
             # Follow-up runs (verdict, hourly revisit, dispatch) only check merge
             # eligibility; they never classify or file reports, and they report
             # in their own comment so the triage report stays intact.
@@ -408,11 +485,11 @@ jobs:
               has_label deps:awaiting-approval || exit 0
               case "$TESTS" in
                 review_blocked)
-                  note="Tests pass, but cl-percy has open findings on this head. Rechecked hourly while labeled \`deps:awaiting-approval\`." ;;
+                  note="Tests pass, but cl-percy's check on this head is not clean (open findings, or a review that did not finish). Rechecked hourly while labeled \`deps:awaiting-approval\`." ;;
                 unverified|pending)
                   note="Waiting for approval, but tests are \`$TESTS\` on this head now (for example a re-run was cancelled or is still running). Rechecked hourly while labeled \`deps:awaiting-approval\`." ;;
                 *)
-                  gh pr edit "$PR" -R "$REPO" --remove-label deps:awaiting-approval >/dev/null
+                  label
                   note="Tests are \`$TESTS\` on this head now, so this PR no longer waits for approval. Fix or re-run the checks, then re-evaluate with \`$recheck\`." ;;
               esac
               upsert_comment "<!-- dependency-update-followup -->" "<!-- dependency-update-followup -->
@@ -426,30 +503,42 @@ jobs:
             passed|exempt)
               # A passing head supersedes any earlier follow-up notice.
               fid=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
-                --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- dependency-update-followup -->"))) | .id' | head -n1)
+                --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dependency-update-followup -->"))) | .id' | head -n1)
               [ -z "$fid" ] || gh api -X DELETE "repos/$REPO/issues/comments/$fid" >/dev/null
-              if has_label deps:needs-fix && [ "$PERCY_CLEAN" != true ]; then
-                # Queue it: the hourly revisit merges once the verdict settles.
-                gh label create deps:awaiting-approval -R "$REPO" --color c5def5 --description "Tested dependency update waiting for approval" --force >/dev/null
-                gh pr edit "$PR" -R "$REPO" --add-label deps:awaiting-approval >/dev/null
-                upsert_comment "<!-- dependency-update-review -->" "<!-- dependency-update-review -->
-          $head
-
-          Checks pass. This PR carries a fix, so it merges after a clean cl-percy verdict on this head (\`@cl-percy start\`); rechecked hourly while labeled \`deps:awaiting-approval\`."
-                exit 0
-              fi
-              if ! protected=$(gh api "repos/$REPO/branches/$BASE" --jq .protected) || { [ "$protected" != true ] && [ "$protected" != false ]; }; then
+              # The merge policy is read from the live target, so a change made
+              # while this run waited applies; a changed mapping voids this
+              # evaluation. Any read failure stops the step.
+              gh api "repos/$REPO/contents/.github/dependency-update-tests.json?ref=$BASE" --jq .content | base64 -d > "$RUNNER_TEMP/live-config.json"
+              HUMAN_APPROVAL=$(jq -r '.human_approval == true' "$RUNNER_TEMP/live-config.json")
+              # CI does not rerun on a retarget, so the checks on an unchanged head
+              # may be for the old target. Read from the PR's timeline, not from
+              # a label another run has to write first.
+              retargeted=$(gh api --paginate "repos/$REPO/issues/$PR/timeline?per_page=100" \
+                --jq '[.[] | select(.event == "base_ref_changed")] | length' | awk '{n += $1} END {print n + 0}')
+              if [ "$(sha256sum < "$RUNNER_TEMP/live-config.json" | cut -c1-64)" != "$CONFIG_SHA" ]; then
+                msg="The test mapping on \`$BASE\` changed while this PR was evaluated, so this result is not used. Re-evaluate with \`$recheck\`."
+              elif [ "$retargeted" -gt 0 ]; then
+                label deps:retargeted d93f0b "Retargeted dependency PR; a maintainer merges it"
+                msg="Tests pass on this head, but this PR was retargeted at some point and CI does not rerun on a retarget. A maintainer makes sure CI ran against the current target (push, or close and reopen) and merges it."
+              elif ! bot_pushed && [ "$PERCY_CLEAN" != true ] && ! approved_at_head; then
+                waiting
+                [ "$HUMAN_APPROVAL" = true ] || request_percy
+                msg="Checks pass. This head was not shown to be pushed by the bot alone (for example someone else pushed a fix), so it needs a clean cl-percy verdict (\`@cl-percy start\`) or a maintainer's approval on this head; rechecked hourly while labeled \`deps:awaiting-approval\`."
+              elif ! protected=$(gh api "repos/$REPO/branches/$BASE" --jq .protected) || { [ "$protected" != true ] && [ "$protected" != false ]; }; then
                 msg="Could not determine whether \`$BASE\` is protected; not merging. Re-run later."
-              elif [ "$protected" = false ]; then
-                if merge; then msg="Merged."; else msg="The merge was refused (see the run)."; fi
-              elif [ "$PERCY_CLEAN" = true ] && approved_at_head; then
-                if merge; then msg="Clean cl-percy verdict and approval on this head; merged."; else msg="Clean verdict and approval, but the merge was refused (see the run); merge manually."; fi
-              elif gh label create percival -R "$REPO" --color 5319e7 --description "cl-percy watch mode" --force >/dev/null \
-                && gh label create deps:awaiting-approval -R "$REPO" --color c5def5 --description "Tested dependency update waiting for approval" --force >/dev/null \
-                && gh pr edit "$PR" -R "$REPO" --add-label percival --add-label deps:awaiting-approval >/dev/null; then
-                msg="The branch is protected. Added the \`percival\` label to request cl-percy review; this workflow merges this head after a clean verdict and an approval on it (it re-checks hourly while the PR is labeled \`deps:awaiting-approval\`)."
+              elif [ "$protected" = false ] && [ "$HUMAN_APPROVAL" != true ]; then
+                if merge; then msg="Merged."; else label; msg="The merge was refused (see the run)."; fi
+              elif approved_at_head; then
+                if merge; then msg="Approved on this head; merged."; else label; msg="Approved, but the merge was refused (see the run); merge manually."; fi
               else
-                msg="The branch is protected and the \`percival\` label could not be added. Request a cl-percy review manually; this workflow merges this head after a clean verdict and an approval on it."
+                waiting
+                if [ "$HUMAN_APPROVAL" = true ]; then
+                  who="a maintainer's approval (cl-percy is input, not authorization, in this repository)"
+                else
+                  who="an approval (cl-percy's clean review or a maintainer's)"
+                  request_percy
+                fi
+                msg="Tests pass. This head merges after $who on it; rechecked hourly while labeled \`deps:awaiting-approval\`."
               fi
               upsert_comment "<!-- dependency-update-review -->" "<!-- dependency-update-review -->
           $head
@@ -458,19 +547,18 @@ jobs:
               exit 0 ;;
             review_blocked)
               # Tested; keep it in the hourly queue until the review is clean.
-              gh label create deps:awaiting-approval -R "$REPO" --color c5def5 --description "Tested dependency update waiting for approval" --force >/dev/null
-              gh pr edit "$PR" -R "$REPO" --add-label deps:awaiting-approval >/dev/null
+              waiting
               upsert_comment "<!-- dependency-update-review -->" "<!-- dependency-update-review -->
           $head
 
-          Tests pass, but cl-percy has open findings on this head. Address them; this workflow merges after a clean verdict (rechecked hourly while labeled \`deps:awaiting-approval\`)."
+          Tests pass, but cl-percy's check on this head is not clean (open findings, or a review that did not finish). Address the findings or let the review finish; after a clean verdict this head goes through the merge rules again (rechecked hourly while labeled \`deps:awaiting-approval\`)."
               exit 0 ;;
             unverified)
               label "deps:needs-tests" fbca04 "Dependency update needs tests run before merging"
               upsert_comment "<!-- dependency-update-review -->" "<!-- dependency-update-review -->
           $head
 
-          Not verified: some changed files map to no test check in \`.github/dependency-update-tests.json\`, or a required check did not succeed (missing, cancelled or not started). Re-run the checks or run the affected tests before merging."
+          Not verified: some changed files map to no test check in \`.github/dependency-update-tests.json\`, or a required check did not succeed (missing, cancelled or not started). Re-run the checks or run the affected tests before merging. Changes under \`.github/workflows/\` or \`.github/actions/\` never count as tested: a maintainer reviews and merges them."
               exit 0 ;;
             pending)
               label "deps:needs-review" d4c5f9 "Dependency update needs manual handling"
@@ -486,15 +574,16 @@ jobs:
           runs=$(gh api --paginate "repos/$REPO/commits/$SHA/check-runs?filter=latest&per_page=100" \
             --jq '.check_runs[] | select(.app.slug != "cl-percy" and ((.name | startswith("dependency-update ")) | not)
                     and (.conclusion == "failure" or .conclusion == "timed_out")) | "\(.app.slug):\(.id)"')
-          statuses=$(gh api "repos/$REPO/commits/$SHA/status" --jq '.statuses[] | select(.state == "failure" or .state == "error") | "status:\(.id)"')
+          statuses=$(gh api --paginate "repos/$REPO/commits/$SHA/status?per_page=100" --jq '.statuses[] | select(.state == "failure" or .state == "error") | "status:\(.id)"')
           current=$(printf '%s\n%s\n' "$runs" "$statuses" | jq -R -s -c 'split("\n") | map(select(length > 0)) | unique')
           if [ "$current" != "$FAILED_SET" ]; then
+            # Labels and the review comment stay as a newer run may have set them;
+            # a separate notice (dropped by the next passing evaluation) says how to re-assess.
             echo "Failures changed since the assessment ($FAILED_SET -> $current); not publishing."
-            label "deps:needs-review" d4c5f9 "Dependency update needs manual handling"
-            upsert_comment "<!-- dependency-update-review -->" "<!-- dependency-update-review -->
+            upsert_comment "<!-- dependency-update-followup -->" "<!-- dependency-update-followup -->
           $head
 
-          The checks changed while their failure was being assessed (for example a re-run), so the assessment was discarded. To re-assess the current failures, close and reopen this PR, or push to it."
+          The checks changed while their failure was being assessed (for example a re-run), so the assessment was discarded. To re-assess a failure, close and reopen this PR or push to it; if the checks now pass, \`$recheck\` evaluates this head for merge."
             exit 0
           fi
           if [ -z "$RESULT" ] || ! printf '%s' "$RESULT" | jq -e . >/dev/null 2>&1; then
@@ -517,18 +606,19 @@ jobs:
 
           if [ "$assess" = behavioral_or_breaking ]; then
             label "deps:would-break" b60205 "Dependency update would change behaviour or break"
-            # Deduplicate on the bot's branch and its first commit subject, which
-            # name the dependency and version transition and change with it (PR
-            # title edits don't); never on model text. The issue title is
-            # shortened to GitHub's limit.
-            subject=$(gh api "repos/$REPO/pulls/$PR/commits?per_page=1" --jq '.[0].commit.message' | head -n1)
-            key=$(printf '%s\n%s' "$HEAD_REF" "$subject" | sha256sum | cut -c1-16)
+            # Deduplicate on the bot's branch and the added and removed lines of
+            # the assessed diff, which stay the same across a rebase and change with the
+            # version transition (also for reused branches such as lock-file
+            # maintenance); never on model text. The issue title is shortened to
+            # GitHub's limit.
+            key=$(printf '%s\n%s' "$HEAD_REF" "$CHANGED_SHA" | sha256sum | cut -c1-16)
             dep=$(printf '%s' "$dep" | cut -c1-80); from=$(printf '%s' "$from" | cut -c1-30); to=$(printf '%s' "$to" | cut -c1-30)
             breaks=$(printf '%s' "$breaks" | cut -c1-60)
             prefix="Recommended dependency update would break: $dep $from → $to ("
-            existing=$(gh issue list -R "$REPO" --state open --search "dependency-update-key-$key in:body" --limit 50 --json url,body \
-              | jq -r --arg k "dependency-update-key-$key" '[.[] | select(.body | contains($k))][0].url // empty')
+            existing=$(gh issue list -R "$REPO" --state all --search "dependency-update-key-$key in:body" --limit 50 --json url,body \
+              | jq -r --arg k "Deduplication key: dependency-update-key-$key" '[.[] | select(.body | sub("\\s+$"; "") | endswith($k))][0].url // empty')
             if [ -z "$existing" ]; then
+              unchanged || { echo "PR changed since evaluation; not filing an issue."; exit 0; }
               existing=$(gh issue create -R "$REPO" --title "$prefix$breaks)" --body "The recommended dependency update in $PR_URL would cause a behavioral or breaking change, according to the dependency-update workflow ([run]($RUN_URL)). Confirm before acting.
 
           Impact assessment (AI-generated):
@@ -549,5 +639,5 @@ jobs:
           Fix plan (AI-generated, no behavioral change expected):
           $(block "$(r .fix_plan 4000)")
 
-          Push the fix to this branch and run \`@cl-percy start\`. Automatic merging also needs mapped test coverage for every changed file and any required approval; if the fix touches an unmapped file, verify the affected tests and merge manually after a clean verdict."
+          Push the fix to this branch and run \`@cl-percy start\`. A pushed fix merges here only with mapped test coverage for every changed file and a clean cl-percy verdict or a maintainer's approval on the new head."
           fi
