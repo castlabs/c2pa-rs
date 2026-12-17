@@ -1,1 +1,3 @@
 experiments: [acr]
+public:
+  enabled: true
