@@ -19,3 +19,15 @@ For PRs reviewed by cl-percy, read and follow the
 [Product-maintained review guide](https://github.com/castlabs/stardustproof-oriproof-product/blob/main/docs/automated-review.md).
 The guide is private. If you cannot open it, for example as an external
 contributor, answer the review's findings in their threads as usual.
+
+## Branches
+
+`main` is an exact mirror of contentauth/c2pa-rs `main`; update it only by
+fast-forwarding to upstream. `stardustproof/main` is the default branch:
+upstream's code plus castlabs' own files and changes (this file,
+`CLAUDE.md`, `REVIEW.md`, `.github/percival.yml`, the dependency-update
+workflow and its mapping). Merge `main` into `stardustproof/main` with a
+merge commit (never a squash) after each mirror update, and at least monthly
+or when CI on `stardustproof/main` fails for reasons upstream has fixed (a
+new Rust release or advisory). Keep conflict resolutions reviewable: resolve
+them in the merge commit and describe each one in the PR.
